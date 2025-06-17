@@ -103,7 +103,14 @@ boot_alloc(uint32_t n)
 	//
 	// LAB 2: Your code here.
 
-	return NULL;
+	result = nextfree;
+	nextfree = ROUNDUP(nextfree+n,PGSIZE);
+
+	if(nextfree > ((char *) (npages * PGSIZE +KERNBASE))){
+		panic("boot_alloc: out of physical memory");
+	}
+
+	return result;
 }
 
 // Set up a two-level page table:
@@ -125,7 +132,7 @@ mem_init(void)
 	i386_detect_memory();
 
 	// Remove this line when you're ready to test this function.
-	panic("mem_init: This function is not finished\n");
+	//panic("mem_init: This function is not finished\n");
 
 	//////////////////////////////////////////////////////////////////////
 	// create initial page directory.
@@ -148,7 +155,7 @@ mem_init(void)
 	// array.  'npages' is the number of physical pages in memory.  Use memset
 	// to initialize all fields of each struct PageInfo to 0.
 	// Your code goes here:
-
+	pages = boot_alloc(npages * sizeof(struct PageInfo));
 
 	//////////////////////////////////////////////////////////////////////
 	// Now that we've allocated the initial kernel data structures, we set
@@ -173,6 +180,8 @@ mem_init(void)
 	//    - pages itself -- kernel RW, user NONE
 	// Your code goes here:
 
+	boot_map_region(kern_pgdir,UPAGES,PTSIZE,PADDR(pages),PTE_U);
+
 	//////////////////////////////////////////////////////////////////////
 	// Use the physical memory that 'bootstack' refers to as the kernel
 	// stack.  The kernel stack grows down from virtual address KSTACKTOP.
@@ -185,6 +194,8 @@ mem_init(void)
 	//     Permissions: kernel RW, user NONE
 	// Your code goes here:
 
+	boot_map_region(kern_pgdir,KSTACKTOP-KSTKSIZE,KSTKSIZE,PADDR(bootstack),PTE_W);
+
 	//////////////////////////////////////////////////////////////////////
 	// Map all of physical memory at KERNBASE.
 	// Ie.  the VA range [KERNBASE, 2^32) should map to
@@ -193,6 +204,7 @@ mem_init(void)
 	// we just set up the mapping anyway.
 	// Permissions: kernel RW, user NONE
 	// Your code goes here:
+	boot_map_region(kern_pgdir,KERNBASE,((size_t) 0x100000000 - KERNBASE),0,PTE_W);
 
 	// Check that the initial page directory has been set up correctly.
 	check_kern_pgdir();
@@ -257,6 +269,16 @@ page_init(void)
 		pages[i].pp_link = page_free_list;
 		page_free_list = &pages[i];
 	}
+	// first available address from extended memory
+	uint32_t free_addr = (uint32_t) ROUNDUP(PADDR(boot_alloc(0)), PGSIZE);
+
+	// put available pages from extended memory in the free list
+	// i.e. pages in the range [PADDR(boot_alloc(0), end of physical memory)
+	for (i = free_addr / PGSIZE; i < npages; i++) {
+		pages[i].pp_ref = 0;
+		pages[i].pp_link = page_free_list;
+		page_free_list = &pages[i];
+	}
 }
 
 //
@@ -274,8 +296,17 @@ page_init(void)
 struct PageInfo *
 page_alloc(int alloc_flags)
 {
+	struct PageInfo *page = page_free_list;
+	if(!page){
+		return NULL;
+	}
+
+	page_free_list = page->pp_link;
+	page->pp_link=NULL;
+
+	if(alloc_flags & ALLOC_ZERO) memset(page2kva(page),0,PGSIZE);
 	// Fill this function in
-	return 0;
+	return page;
 }
 
 //
@@ -288,6 +319,15 @@ page_free(struct PageInfo *pp)
 	// Fill this function in
 	// Hint: You may want to panic if pp->pp_ref is nonzero or
 	// pp->pp_link is not NULL.
+
+	// jasno sefe  (nije )
+	if(!pp || pp->pp_ref!=0 || pp->pp_link != NULL){
+		panic("page_free : dana invalid page");
+	}
+	pp->pp_ref = 0;
+	pp->pp_link=page_free_list;
+	page_free_list = pp;
+
 }
 
 //
@@ -327,7 +367,23 @@ pte_t *
 pgdir_walk(pde_t *pgdir, const void *va, int create)
 {
 	// Fill this function in
-	return NULL;
+	pde_t *pde = &pgdir[PDX(va)];
+	pde_t *page_table;
+
+	if(!(*pde & PTE_P)){
+		if(!create){
+			return NULL;
+		}
+		struct PageInfo *new_p = page_alloc(ALLOC_ZERO);
+		
+		if(!new_p){
+			return NULL;
+		}
+		new_p->pp_ref++;
+		*pde = page2pa(new_p) | PTE_P | PTE_U | PTE_W;
+	}
+	page_table = KADDR(PTE_ADDR(*pde));
+	return &page_table[PTX(va)];
 }
 
 //
@@ -344,7 +400,13 @@ pgdir_walk(pde_t *pgdir, const void *va, int create)
 static void
 boot_map_region(pde_t *pgdir, uintptr_t va, size_t size, physaddr_t pa, int perm)
 {
-	// Fill this function in
+	for(int i=0 ; i< size / PGSIZE; va+=PGSIZE, pa+=PGSIZE,i++){
+		pte_t *pte=pgdir_walk(pgdir,(const void *)va,1);
+		if(!pte){
+			panic("boot_map_region: nije se mogla alocirat memorija");
+		}
+		*pte = pa | perm | PTE_P;
+	}
 }
 
 //
@@ -376,6 +438,17 @@ int
 page_insert(pde_t *pgdir, struct PageInfo *pp, void *va, int perm)
 {
 	// Fill this function in
+
+	pte_t *pte = pgdir_walk(pgdir,va,1);
+	if(!pte){
+		return -E_NO_MEM;
+	}
+
+	pp->pp_ref++;
+	if(*pte & PTE_P){
+		page_remove(pgdir,va);
+	}
+	*pte=page2pa(pp) | perm | PTE_P;
 	return 0;
 }
 
@@ -394,7 +467,14 @@ struct PageInfo *
 page_lookup(pde_t *pgdir, void *va, pte_t **pte_store)
 {
 	// Fill this function in
-	return NULL;
+	pte_t *pte = pgdir_walk(pgdir,va,0);
+	if(!pte || !(*pte & PTE_P)){
+		return NULL;
+	}
+	if(pte_store){
+		*pte_store=pte;
+	}
+	return pa2page(PTE_ADDR(*pte));
 }
 
 //
@@ -416,6 +496,14 @@ void
 page_remove(pde_t *pgdir, void *va)
 {
 	// Fill this function in
+	pte_t *pte;
+	struct PageInfo *page_info = page_lookup(pgdir,va,&pte);
+	if(!page_info){
+		return ; 
+	}
+	*pte = 0;
+	page_decref(page_info);
+	tlb_invalidate(pgdir,va);
 }
 
 //
