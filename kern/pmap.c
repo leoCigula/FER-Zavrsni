@@ -216,6 +216,10 @@ mem_init(void)
 	// Permissions: kernel RW, user NONE
 	// Your code goes here:
 
+	// 0x100000000 is actually 0 because we have 4-byte size_t
+	// but let's leave it like this in case something changes
+	boot_map_region(kern_pgdir, KERNBASE, ((size_t) 0x100000000 - KERNBASE), 0, PTE_W);
+
 	// Initialize the SMP-related parts of the memory map
 	mem_init_mp();
 
@@ -266,7 +270,10 @@ mem_init_mp(void)
 	//     Permissions: kernel RW, user NONE
 	//
 	// LAB 4: Your code here:
-
+	for (int i = 0; i < NCPU; i++) {
+		intptr_t kstacktop_i = KSTACKTOP - i * (KSTKSIZE + KSTKGAP);
+		boot_map_region(kern_pgdir, kstacktop_i - KSTKSIZE, KSTKSIZE, PADDR(percpu_kstacks[i]), PTE_W);
+	}
 }
 
 // --------------------------------------------------------------
@@ -308,8 +315,12 @@ page_init(void)
 	size_t i;
 
 	// put all pages from base memory in the free list except for page 0
+	// and page 7 (page starting at MPENTRY_PADDR)
 	// i.e. pages in the range [4KB, 640KB)
 	for (i = 1; i < npages_basemem; i++) {
+		if (i == MPENTRY_PADDR / PGSIZE) {
+			continue; // this physical page is used for MMIO
+		}
 		pages[i].pp_ref = 0;
 		pages[i].pp_link = page_free_list;
 		page_free_list = &pages[i];
@@ -617,7 +628,19 @@ mmio_map_region(physaddr_t pa, size_t size)
 	// Hint: The staff solution uses boot_map_region.
 	//
 	// Your code here:
-	panic("mmio_map_region not implemented");
+
+	pa = ROUNDDOWN(pa, PGSIZE);
+	size = ROUNDUP(size, PGSIZE);
+	if (base + size > MMIOLIM) { // possible overflow here?
+		panic("mmio_map_region: mapping exceeds MMIOLIM");
+	}
+
+	boot_map_region(kern_pgdir, base, size, pa, PTE_PCD|PTE_PWT|PTE_W);
+
+	void *result = (void *) base;
+	base += size; // possible overflow?
+
+	return result;
 }
 
 static uintptr_t user_mem_check_addr;
@@ -649,7 +672,7 @@ user_mem_check(struct Env *env, const void *va, size_t len, int perm)
 
 	for (; addr < end; addr += PGSIZE) {
 		pte = pgdir_walk(env->env_pgdir, addr, 0);
-		if (((int) addr >= ULIM) || !pte || !(*pte & perm & PTE_P)) {
+		if (((int) addr >= ULIM) || !pte || !(*pte & PTE_P) || (*pte & perm) != perm) {
 			user_mem_check_addr = (uintptr_t) (addr < va ? va : addr);
 			return -E_FAULT;
 		}
