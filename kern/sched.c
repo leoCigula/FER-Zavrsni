@@ -5,16 +5,12 @@
 #include <kern/pmap.h>
 #include <kern/monitor.h>
 
-#define NEXTENV(env) (envs + ((env) - envs + 1) % NENV)
-
 void sched_halt(void);
 
 // Choose a user environment to run and run it.
 void
 sched_yield(void)
 {
-	struct Env *idle;
-
 	// Implement simple round-robin scheduling.
 	//
 	// Search through 'envs' for an ENV_RUNNABLE environment in
@@ -31,25 +27,32 @@ sched_yield(void)
 	// below to halt the cpu.
 
 	// LAB 4: Your code here.
-	struct Env *env = curenv ? NEXTENV(curenv) : envs;
-	struct Env *beggined_from = env;
+	struct Env *idle = curenv;
+	int idle_envid = (idle == NULL) ? -1 : ENVX(idle->env_id);
+	int i;
 
-	do {
-		if (env && env->env_status == ENV_RUNNABLE) {
-			env_run(env);
+	// search envs after idle
+	for (i = idle_envid + 1; i < NENV; i++) {
+		if (envs[i].env_status == ENV_RUNNABLE) {
+			env_run(&envs[i]);
 		}
+	}
 
-		env = NEXTENV(env);
-	} while (env != beggined_from);
+	// find from 1st env if not found
+	for (i = 0; i < idle_envid; i++) {;
+		if (envs[i].env_status == ENV_RUNNABLE) {
+			env_run(&envs[i]);
+		}
+	}
 
-	if (curenv && curenv->env_status == ENV_RUNNING) {
-		env_run(curenv);
+	// if still not found, try idle
+	if(idle != NULL && idle->env_status == ENV_RUNNING) {
+		env_run(idle);
 	}
 
 	// sched_halt never returns
 	sched_halt();
 }
-
 // Halt this CPU when there is nothing to do. Wait until the
 // timer interrupt wakes it up. This function never returns.
 //
